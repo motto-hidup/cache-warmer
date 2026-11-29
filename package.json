@@ -1,7 +1,7 @@
 {
-  "name": "penida-cache-warmer",
-  "version": "1.0.0",
-  "description": "Cache warmer script for PenidaDiveCenter using Cloudflare and sitemap",
+  "name": "mottohidup-cache-warmer",
+  "version": "2.0.0",
+  "description": "Cache warmer for mottohidup.com (Next.js on Vercel behind Cloudflare), from its sitemap",
   "main": "index.js",
   "type": "module",
   "scripts": {
@@ -13,9 +13,10 @@
     "cache",
     "warmer",
     "cloudflare",
-    "wordpress",
+    "vercel",
     "sitemap",
-    "seo"
+    "seo",
+    "nextjs"
   ],
   "dependencies": {
     "axios": "^1.10.0",

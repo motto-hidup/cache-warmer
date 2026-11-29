@@ -21,9 +21,10 @@ const USER_AGENTS = {
   id: "MottoHidup-CacheWarmer-ID/1.0",
 };
 
-/* ====== CLOUDFLARE (opsional) ====== */
+/* ====== CLOUDFLARE PURGE (opsional) ====== */
 const CLOUDFLARE_ZONE_ID = process.env.CLOUDFLARE_ZONE_ID;
 const CLOUDFLARE_API_TOKEN = process.env.CLOUDFLARE_API_TOKEN;
+let cloudflareConfigWarningShown = false;
 
 /* ====== UTIL ====== */
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -56,7 +57,7 @@ class AppsScriptLogger {
     url = "",
     status = "",
     cfCache = "",
-    lsCache = "",
+    originCache = "",
     cfRay = "",
     responseMs = "",
     error = 0,
@@ -69,8 +70,8 @@ class AppsScriptLogger {
       country, // country
       url, // url
       status, // status code
-      cfCache, // cf_cache
-      lsCache, // vercel_cache (dipakai utk LiteSpeed)
+      cfCache, // cf_cache (cf-cache-status)
+      originCache, // vercel_cache (x-vercel-cache)
       cfRay, // cf_ray
       typeof responseMs === "number" ? responseMs : "", // response_ms
       error ? 1 : 0, // error (0/1)
@@ -94,7 +95,7 @@ class AppsScriptLogger {
       const res = await axios.post(
         APPS_SCRIPT_URL,
         { sheetName: this.sheetName, rows: this.rows },
-        { timeout: 20000, headers: { "Content-Type": "application/json" } }
+        { timeout: 120000, headers: { "Content-Type": "application/json" } }
       );
       console.log("Apps Script response:", res.status, res.data);
       if (!res.data?.ok) console.warn("Apps Script replied error:", res.data);
@@ -121,6 +122,16 @@ function buildAxiosCfg(country, extra = {}) {
   return cfg;
 }
 
+function buildRevalidationAxiosCfg(country) {
+  const cfg = buildAxiosCfg(country, { timeout: 15000 });
+  cfg.headers = {
+    ...cfg.headers,
+    "Cache-Control": "no-cache",
+    Pragma: "no-cache",
+  };
+  return cfg;
+}
+
 /* ====== SITEMAP ====== */
 async function fetchWithProxy(url, country, timeout = 15000) {
   const cfg = buildAxiosCfg(country, { timeout });
@@ -130,25 +141,40 @@ async function fetchWithProxy(url, country, timeout = 15000) {
 
 async function fetchIndexSitemaps(domain, country) {
   try {
-    // WordPress Yoast umumnya: /sitemap_index.xml
-    const xml = await fetchWithProxy(
-      `${domain}/sitemap_index.xml`,
-      country,
-      15000
-    );
+    const xml = await fetchWithProxy(`${domain}/sitemap.xml`, country);
     const result = await parseStringPromise(xml, {
       explicitArray: false,
       ignoreAttrs: true,
     });
     const sitemapList = result?.sitemapindex?.sitemap;
-    if (!sitemapList) return [];
-    const sitemaps = Array.isArray(sitemapList) ? sitemapList : [sitemapList];
-    return sitemaps.map((entry) => entry.loc).filter(Boolean);
+    if (sitemapList) {
+      return {
+        sitemaps: (Array.isArray(sitemapList) ? sitemapList : [sitemapList])
+          .map((e) => e.loc)
+          .filter(Boolean),
+        urls: [],
+      };
+    }
+
+    // Some sites redirect /sitemap.xml to a sitemap containing URLs
+    // directly instead of a sitemap index containing child sitemap files.
+    const urlList = result?.urlset?.url;
+    if (urlList) {
+      return {
+        sitemaps: [],
+        urls: (Array.isArray(urlList) ? urlList : [urlList])
+          .map((e) => e.loc)
+          .filter(Boolean),
+      };
+    }
+
+    console.warn(`[${country}] Sitemap response has no <sitemapindex> or <urlset>`);
+    return { sitemaps: [], urls: [] };
   } catch (err) {
     console.warn(
-      `[${country}] ❌ Failed to fetch sitemap index: ${err?.message || err}`
+      `[${country}] Failed to fetch sitemap index: ${err?.message || err}`
     );
-    return [];
+    return { sitemaps: [], urls: [] };
   }
 }
 
@@ -165,8 +191,7 @@ async function fetchUrlsFromSitemap(sitemapUrl, country) {
     return urls.map((entry) => entry.loc).filter(Boolean);
   } catch (err) {
     console.warn(
-      `[${country}] ❌ Failed to fetch URLs from ${sitemapUrl}: ${
-        err?.message || err
+      `[${country}] ❌ Failed to fetch URLs from ${sitemapUrl}: ${err?.message || err
       }`
     );
     return [];
@@ -182,38 +207,92 @@ async function retryableGet(url, cfg, retries = 3) {
     } catch (err) {
       lastError = err;
       const code = err?.code || "";
-      const retryable =
+      const status = err?.response?.status;
+
+      // Retry jika network error ATAU server error (502, 503, 504)
+      const isNetworkError =
         axios.isAxiosError(err) &&
         ["ECONNABORTED", "ECONNRESET", "ETIMEDOUT"].includes(code);
-      if (!retryable) break;
-      await sleep(2000);
+      const isServerError = [502, 503, 504].includes(status);
+
+      if (!isNetworkError && !isServerError) break;
+
+      console.log(`  ⟳ Retry ${i + 1}/${retries} for ${url} (${status || code})`);
+      await sleep(3000); // tunggu 3 detik sebelum retry
     }
   }
   throw lastError;
 }
 
+function readCacheHeaders(headers) {
+  const originCache = headers["x-vercel-cache"] || "N/A";
+  const cfCache = headers["cf-cache-status"] || "N/A";
+  const cfRay = headers["cf-ray"] || "";
+  const cfPop = cfRay.includes("-")
+    ? cfRay.slice(cfRay.lastIndexOf("-") + 1)
+    : "N/A";
+  const cfAge = headers.age || "N/A";
+
+  return { originCache, cfCache, cfPop, cfAge, cfRay: cfRay || "N/A" };
+}
+
+/** Status Vercel yang sehat: HIT, atau PRERENDER (halaman statis dari hasil build) */
+const HEALTHY_VERCEL = new Set(["hit", "prerender"]);
+
+function isVercelMiss(value) {
+  return String(value)
+    .toLowerCase()
+    .split(",")
+    .map((part) => part.trim())
+    .includes("miss");
+}
+
 async function purgeCloudflareCache(url) {
-  if (!CLOUDFLARE_ZONE_ID || !CLOUDFLARE_API_TOKEN) return;
+  if (!CLOUDFLARE_ZONE_ID || !CLOUDFLARE_API_TOKEN) {
+    if (!cloudflareConfigWarningShown) {
+      console.warn(
+        "Cloudflare purge disabled (missing CLOUDFLARE_ZONE_ID or CLOUDFLARE_API_TOKEN)."
+      );
+      cloudflareConfigWarningShown = true;
+    }
+    return false;
+  }
+
   try {
     const purgeRes = await axios.post(
       `https://api.cloudflare.com/client/v4/zones/${CLOUDFLARE_ZONE_ID}/purge_cache`,
       { files: [url] },
       {
+        timeout: 15000,
+        proxy: false,
         headers: {
           Authorization: `Bearer ${CLOUDFLARE_API_TOKEN}`,
           "Content-Type": "application/json",
         },
       }
     );
+
     if (purgeRes.data?.success) {
-      console.log(`✅ Cloudflare cache purged: ${url}`);
-    } else {
-      console.warn(`⚠️ Failed to purge Cloudflare: ${url}`);
+      console.log(`  ♻ Cloudflare cache purged: ${url}`);
+      return true;
     }
-  } catch {
-    console.warn(`❌ Error purging Cloudflare: ${url}`);
+
+    console.warn(
+      `  ⚠ Cloudflare purge rejected for ${url}: ${JSON.stringify(
+        purgeRes.data?.errors || []
+      )}`
+    );
+  } catch (err) {
+    console.warn(
+      `  ❌ Cloudflare purge error for ${url}: ${
+        err?.response?.data?.errors?.[0]?.message || err?.message || err
+      }`
+    );
   }
+
+  return false;
 }
+
 
 async function warmUrls(urls, country, logger, batchSize = 1, delay = 2000) {
   const batches = Array.from(
@@ -226,39 +305,90 @@ async function warmUrls(urls, country, logger, batchSize = 1, delay = 2000) {
       batch.map(async (url) => {
         const t0 = Date.now();
         try {
-          const res = await retryableGet(
+          let res = await retryableGet(
             url,
             buildAxiosCfg(country, { timeout: 15000 }),
             3
           );
-          const dt = Date.now() - t0;
+          const initialCache = readCacheHeaders(res.headers);
+          let purgeMessage = "";
 
-          const cfCache = res.headers["cf-cache-status"] || "N/A";
-          const lsCache = res.headers["x-litespeed-cache"] || "N/A";
-          const cfRay = res.headers["cf-ray"] || "N/A";
-          const cfEdge = cfRay.includes("-") ? cfRay.split("-")[1] : "N/A";
+          if (String(initialCache.originCache).toLowerCase() === "stale") {
+            const purged = await purgeCloudflareCache(url);
+            if (purged) await sleep(750);
+            purgeMessage = purged
+              ? "Cloudflare purged; requesting Vercel revalidation (initial vercel=STALE)"
+              : "Requesting Vercel revalidation (initial vercel=STALE)";
+
+            try {
+              res = await retryableGet(
+                url,
+                buildRevalidationAxiosCfg(country),
+                1
+              );
+            } catch (revalidationError) {
+              const message = revalidationError?.message || "revalidation failed";
+              console.warn(
+                `[${country}] Vercel synchronous revalidation failed for ${url}: ${message}`
+              );
+              purgeMessage += `; revalidation failed: ${message}`;
+            }
+          } else if (isVercelMiss(initialCache.originCache)) {
+            // Kalau Vercel MISS, buang salinan CF lalu warm ulang.
+            // Status selain HIT dipurge setelah respons akhir dibaca di bawah.
+            const purged = await purgeCloudflareCache(url);
+            if (purged) {
+              await sleep(750);
+              res = await retryableGet(
+                url,
+                buildAxiosCfg(country, { timeout: 15000 }),
+                3
+              );
+              purgeMessage = `Cloudflare purged and rewarmed (initial vercel=${initialCache.originCache})`;
+            }
+          }
+
+          const dt = Date.now() - t0;
+          const { originCache, cfCache, cfPop, cfAge, cfRay } = readCacheHeaders(
+            res.headers
+          );
+          const cfAgeLabel = cfAge === "N/A" ? cfAge : `${cfAge}s`;
+
+          const originCacheStatus = String(originCache).trim().toLowerCase();
+          if (!HEALTHY_VERCEL.has(originCacheStatus)) {
+            console.log(
+              `[${country}] Vercel cache ${originCache}; purging Cloudflare because status is not HIT/PRERENDER: ${url}`
+            );
+            if (
+              originCacheStatus === "stale" &&
+              String(cfCache).toLowerCase() === "hit"
+            ) {
+              console.warn(
+                `[${country}] Cloudflare still served a cached STALE response: ${url}`
+              );
+            }
+            const purged = await purgeCloudflareCache(url);
+            purgeMessage += purged
+              ? `; Vercel ${originCache}; Cloudflare purged`
+              : `; Vercel ${originCache}; Cloudflare purge unavailable or failed`;
+          }
 
           console.log(
-            `[${country}] ${res.status} cf=${cfCache} ls=${lsCache} edge=${cfEdge} - ${url}`
+            `[${country}] ${res.status} vercel=${originCache} cf=${cfCache} pop=${cfPop} age=${cfAgeLabel} ${dt}ms - ${url}`
           );
 
           // Kumpulkan log (TIDAK dikirim sekarang; dikirim sekali di akhir run)
           logger.log({
-            country,
+            country: cfPop,
             url,
             status: res.status,
             cfCache,
-            lsCache, // disimpan di kolom 'vercel_cache' (header lama)
+            originCache,
             cfRay,
             responseMs: dt,
             error: 0,
-            message: "",
+            message: purgeMessage,
           });
-
-          // Aturan purge: kalau LiteSpeed bukan HIT → purge CF
-          if (String(lsCache).toLowerCase() !== "hit") {
-            await purgeCloudflareCache(url);
-          }
         } catch (err) {
           const dt = Date.now() - t0;
           console.warn(
@@ -281,31 +411,35 @@ async function warmUrls(urls, country, logger, batchSize = 1, delay = 2000) {
   }
 }
 
-/* ====== MAIN (batch per-run, satu tab) ====== */
+/* ====== MAIN (SEQUENTIAL per-country, satu tab) ====== */
 (async () => {
   console.log(`[CacheWarmer] Started: ${new Date().toISOString()}`);
   const logger = new AppsScriptLogger();
 
   try {
-    await Promise.all(
-      Object.entries(DOMAINS_MAP).map(async ([country, domain]) => {
-        const sitemapList = await fetchIndexSitemaps(domain, country);
-        const urlArrays = await Promise.all(
-          sitemapList.map((sitemapUrl) =>
-            fetchUrlsFromSitemap(sitemapUrl, country)
-          )
-        );
-        const urls = urlArrays.flat().filter(Boolean);
+    // Proses BERURUTAN per-negara (bukan paralel)
+    for (const [country, domain] of Object.entries(DOMAINS_MAP)) {
+      console.log(`\n========== [${country.toUpperCase()}] MULAI ==========`);
 
-        console.log(`[${country}] Found ${urls.length} URLs`);
-        logger.log({
-          country,
-          message: `Found ${urls.length} URLs for ${country}`,
-        });
+      const { sitemaps: sitemapList, urls: directUrls } =
+        await fetchIndexSitemaps(domain, country);
+      const urlArrays = await Promise.all(
+        sitemapList.map((sitemapUrl) =>
+          fetchUrlsFromSitemap(sitemapUrl, country)
+        )
+      );
+      const urls = [...directUrls, ...urlArrays.flat()].filter(Boolean);
 
-        await warmUrls(urls, country, logger);
-      })
-    );
+      console.log(`[${country}] Found ${urls.length} URLs`);
+      logger.log({
+        country,
+        message: `Found ${urls.length} URLs for ${country}`,
+      });
+
+      await warmUrls(urls, country, logger);
+
+      console.log(`========== [${country.toUpperCase()}] SELESAI ==========\n`);
+    }
   } finally {
     // Kirim SEKALI di akhir → semua baris tersimpan dalam SATU tab (sheetName per-run)
     logger.setFinished();
